@@ -3,6 +3,8 @@ main = "src/index.ts"
 compatibility_date = "2026-01-01"
 
 [vars]
+GITHUB_OWNER = "takasi316-star"
+GITHUB_REPO = "pokemon-iv100-notifier"
 GITHUB_WORKFLOW_FILE = "scanner.yml"
 GITHUB_REF = "main"
 

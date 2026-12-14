@@ -127,17 +127,14 @@ git push -u origin main
    - **Deploy command**：`npx wrangler deploy`（或若未設 Path 則填 `npx wrangler deploy --config worker/wrangler.toml`）
    點擊 **Save and Deploy** 完成首次部署。
 4. 部署後進入該 Worker 的 **Settings → Variables and Secrets**：
-   - 新增 **Variables**（明文）：
-     - `GITHUB_OWNER`：你的 GitHub 帳號名稱
-     - `GITHUB_REPO`：你的 Repo 名稱（例如 `pokemon-iv100-notifier`）
-     - `GITHUB_WORKFLOW_FILE`：`scanner.yml`
-     - `GITHUB_REF`：`main`
-     - `ALLOWED_CHAT_ID`：步驟 1 的 Chat ID
-   - 新增 **Secrets**（加密）：
-     - `TELEGRAM_BOT_TOKEN`：Bot Token
-     - `GIST_ID`：Secret Gist ID
-     - `GIST_TOKEN`：GitHub PAT
-     - `TELEGRAM_WEBHOOK_SECRET`：自訂一串隨機英數字（例如 `my_secret_987654`，防止外人亂打你的 Webhook URL）
+   - 先修改專案內的 [worker/wrangler.toml](../worker/wrangler.toml) `[vars]` 區塊（填入你的 `GITHUB_OWNER` 與 `GITHUB_REPO`）並推送，**或**將下方所有變數都以 **Secret（加密）** 型態新增（注意：透過網頁手動新增的純文字 `Variable` 在下次 Git 自動重新部署時會被 `wrangler.toml` 覆蓋清空，只有 `Secret` 或寫在 `wrangler.toml` 內的設定會永久保留）：
+     - `ALLOWED_CHAT_ID`：步驟 1 的 Chat ID（建議設為 **Secret**）
+     - `GITHUB_OWNER`：你的 GitHub 帳號名稱（寫在 `wrangler.toml` 或設為 **Secret**）
+     - `GITHUB_REPO`：你的 Repo 名稱（寫在 `wrangler.toml` 或設為 **Secret**）
+     - `TELEGRAM_BOT_TOKEN`：Bot Token（**Secret**）
+     - `GIST_ID`：Secret Gist ID（**Secret**）
+     - `GIST_TOKEN`：GitHub PAT（**Secret**）
+     - `TELEGRAM_WEBHOOK_SECRET`：自訂一串隨機英數字（**Secret**，防止外人亂打你的 Webhook URL）
 5. 記下 Worker 的公開網址（格式類似 `https://pokemon-iv100-webhook.<你的子網域>.workers.dev`）。
 
 ### 方法 B：使用 Wrangler CLI（若電腦已安裝 Node.js）

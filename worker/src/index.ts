@@ -129,6 +129,9 @@ async function saveState(env: Env, state: StateJson): Promise<void> {
 }
 
 async function triggerWorkflow(env: Env, mode: "daily" | "burst" | "scan"): Promise<void> {
+  if (!env.GITHUB_OWNER || !env.GITHUB_REPO) {
+    throw new Error("Missing GITHUB_OWNER or GITHUB_REPO in Cloudflare Worker vars/secrets");
+  }
   const url = `https://api.github.com/repos/${env.GITHUB_OWNER}/${env.GITHUB_REPO}/actions/workflows/${env.GITHUB_WORKFLOW_FILE}/dispatches`;
   const resp = await fetch(url, {
     method: "POST",
