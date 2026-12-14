@@ -172,6 +172,13 @@ https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook?url=https://<你的W
 3. 傳送 `/exclude add 波波 小拉達` 再傳 `/status` 確認排除清單已生效。
 4. 傳送 `/stop` 可隨時提早結束 30 分鐘追蹤；`/pause` 可暫停每日 10:00～12:00 自動排程。
 
+### 開通親友一起使用（白名單模式）
+不需修改 Cloudflare 或 GitHub Secrets，直接照以下三步即可讓親友各自獨立使用：
+1. 請親友在 Telegram 搜尋你的 Bot，點選 **Start** 並傳送任意訊息（例如 `hi`）。
+2. Bot 會自動回覆親友他的專屬數字 **`Chat ID`**（例如 `987654321`）。
+3. 由你（管理員）對 Bot 傳送 **`/allow 987654321`**，Bot 就會開通該親友權限並私訊通知對方；之後親友只要自己傳送「位置」，就會獨立收到該位置附近的 100% 寶可夢通知！
+   （你隨時可用 `/users` 查看所有成員狀態，或用 `/disallow 987654321` 移除權限。）
+
 ---
 
 ## 常見問題排錯

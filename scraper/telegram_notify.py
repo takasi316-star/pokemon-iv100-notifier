@@ -14,17 +14,23 @@ TZ_TAIPEI = timezone(timedelta(hours=8))
 class TelegramNotifier:
     """Send formatted IV100 spawn alerts and status warnings via Telegram Bot API."""
 
-    def __init__(self, bot_token: str, chat_id: str, timeout_sec: int = 15) -> None:
-        self.chat_id = str(chat_id)
+    def __init__(self, bot_token: str, default_chat_id: str, timeout_sec: int = 15) -> None:
+        self.default_chat_id = str(default_chat_id)
         self.timeout_sec = timeout_sec
         self.send_url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
 
-    def send_text(self, text: str, disable_preview: bool = True) -> None:
-        """Send a plain/HTML message to the configured Telegram chat."""
+    def send_text(
+        self,
+        text: str,
+        chat_id: str | None = None,
+        disable_preview: bool = True,
+    ) -> None:
+        """Send a plain/HTML message to a specific Telegram chat (or default_chat_id)."""
+        target_chat_id = str(chat_id or self.default_chat_id)
         resp = requests.post(
             self.send_url,
             json={
-                "chat_id": self.chat_id,
+                "chat_id": target_chat_id,
                 "text": text,
                 "parse_mode": "HTML",
                 "disable_web_page_preview": disable_preview,
@@ -69,8 +75,12 @@ class TelegramNotifier:
             f"🗺️ <a href=\"{maps_url}\">點此開啟 Google Maps 導航</a>"
         )
 
-    def notify_spawns(self, matched: list[tuple[PokemonSpawn, float, int]]) -> None:
-        """Send one Telegram message per matched IV100 Pokemon."""
+    def notify_spawns(
+        self,
+        matched: list[tuple[PokemonSpawn, float, int]],
+        chat_id: str | None = None,
+    ) -> None:
+        """Send one Telegram message per matched IV100 Pokemon to the given chat."""
         for spawn, dist_m, rem_secs in matched:
             msg = self.format_spawn_alert(spawn, dist_m, rem_secs)
-            self.send_text(msg, disable_preview=False)
+            self.send_text(msg, chat_id=chat_id, disable_preview=False)

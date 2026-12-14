@@ -1,4 +1,4 @@
-"""Main entrypoint and scheduling loop for the IV100 Pokemon notifier."""
+"""Main entrypoint and multi-user scheduling loop for the IV100 Pokemon notifier."""
 
 from __future__ import annotations
 
@@ -12,10 +12,12 @@ from typing import Any
 from filter_utils import filter_spawns, prune_notified_spawns
 from gist_store import GistStore
 from telegram_notify import TelegramNotifier
-from twpkinfo_client import ScraperBlockedError, fetch_spawns
+from twpkinfo_client import ScraperBlockedError, fetch_spawns, fetch_spawns_batch
 
 TZ_TAIPEI = timezone(timedelta(hours=8))
 SCAN_INTERVAL_SEC = 600  # 10 minutes
+USER_COOLDOWN_SEC = 540  # 9 minutes (avoids re-scanning another user if a friend triggers mid-interval)
+MIN_SLEEP_SEC = 30.0
 ALERT_COOLDOWN_SEC = 3600  # 60 minutes
 
 
@@ -36,99 +38,6 @@ def _should_send_health_alert(health: dict[str, Any], now_dt: datetime) -> bool:
     return (now_dt - last_alert).total_seconds() >= ALERT_COOLDOWN_SEC
 
 
-def _run_single_tick(
-    store: GistStore,
-    notifier: TelegramNotifier,
-    mode: str,
-    force_report_empty: bool = False,
-) -> tuple[bool, bool]:
-    """Execute one scrape-filter-notify cycle.
-
-    Returns (should_continue_loop, was_blocked).
-    """
-    now_dt = datetime.now(TZ_TAIPEI)
-    now_ts = int(now_dt.timestamp())
-    state = store.load_state()
-    settings = state["settings"]
-    tracking = state["tracking"]
-
-    if mode == "daily" and settings.get("schedule_paused"):
-        print("[daily] Schedule is paused via /pause. Exiting.")
-        return False, False
-
-    if mode == "burst":
-        burst_until = _parse_iso(tracking.get("burst_until"))
-        if burst_until is None or now_dt > burst_until:
-            print("[burst] Burst window expired or stopped via /stop. Exiting.")
-            return False, False
-
-    if mode == "daily" and (now_dt.hour > 12 or (now_dt.hour == 12 and now_dt.minute > 5)):
-        print("[daily] Past 12:05 UTC+8 daily window. Exiting.")
-        return False, False
-
-    loc = state["location"]
-    lat = float(loc["lat"])
-    lng = float(loc["lng"])
-    zoom_out_clicks = int(settings.get("zoom_out_clicks", 3))
-    report_empty = force_report_empty or bool(tracking.get("notify_empty_once"))
-
-    try:
-        spawns, meta = fetch_spawns(lat=lat, lng=lng, zoom_out_clicks=zoom_out_clicks, headless=True)
-        print(
-            f"[{mode}] Scanned ({lat:.5f}, {lng:.5f}) zoom={meta['zoom']} "
-            f"markers={meta['total_markers']} high_iv={meta['high_iv_markers']}"
-        )
-    except ScraperBlockedError as exc:
-        print(f"[{mode}] Blocked by target site: {exc}", file=sys.stderr)
-        state["health"]["consecutive_failures"] = int(state["health"].get("consecutive_failures", 0)) + 1
-        if _should_send_health_alert(state["health"], now_dt):
-            notifier.send_text(
-                f"⚠️ <b>報寶貝爬蟲已暫停（遇網站阻擋或驗證）</b>\n"
-                f"原因：<code>{exc}</code>\n"
-                f"系統已自動中止本次抓取，請稍後人工確認網站狀態。"
-            )
-            state["health"]["last_alert_at"] = now_dt.isoformat()
-        store.save_state(state)
-        return False, True
-    except Exception as exc:  # noqa: BLE001
-        print(f"[{mode}] Scan failed: {exc}", file=sys.stderr)
-        failures = int(state["health"].get("consecutive_failures", 0)) + 1
-        state["health"]["consecutive_failures"] = failures
-        if failures >= 2 and _should_send_health_alert(state["health"], now_dt):
-            notifier.send_text(
-                f"⚠️ <b>報寶貝爬蟲連續失敗 ({failures} 次)</b>\n"
-                f"錯誤：<code>{str(exc)[:200]}</code>\n"
-                f"請檢查 GitHub Actions 執行紀錄。"
-            )
-            state["health"]["last_alert_at"] = now_dt.isoformat()
-        store.save_state(state)
-        return True, False
-
-    state["health"]["consecutive_failures"] = 0
-    notified = prune_notified_spawns(state.get("notified_spawns") or {}, now_dt)
-    matched = filter_spawns(spawns, lat, lng, settings, notified, now_ts)
-
-    if matched:
-        notifier.notify_spawns(matched)
-        for spawn, _, _ in matched:
-            notified[spawn.dedup_key()] = now_dt.isoformat()
-        print(f"[{mode}] Sent {len(matched)} IV100 alert(s).")
-    elif report_empty:
-        iv100_total = sum(1 for s in spawns if s.iv_percent >= 99.99)
-        notifier.send_text(
-            f"🔍 <b>掃描完成</b>\n"
-            f"📍 定位：<code>{lat:.5f}, {lng:.5f}</code>（zoom {meta['zoom']}）\n"
-            f"📊 視野內標記：{meta['total_markers']} 隻（IV100 共 {iv100_total} 隻，無未通知且符合剩餘時間條件的目標）"
-        )
-
-    if tracking.get("notify_empty_once"):
-        tracking["notify_empty_once"] = False
-
-    state["notified_spawns"] = notified
-    store.save_state(state)
-    return True, False
-
-
 def _in_daily_window(now_dt: datetime) -> bool:
     """Return True during the daily 10:00 ~ 12:05 (UTC+8) monitoring window."""
     if now_dt.hour == 10 or now_dt.hour == 11:
@@ -136,51 +45,236 @@ def _in_daily_window(now_dt: datetime) -> bool:
     return now_dt.hour == 12 and now_dt.minute <= 5
 
 
-def _run_loop(mode: str, store: GistStore, notifier: TelegramNotifier) -> int:
-    active_mode = mode
-    if active_mode == "scan":
-        _, blocked = _run_single_tick(store, notifier, mode="scan", force_report_empty=True)
+def _is_user_active(user_entry: dict[str, Any], now_dt: datetime) -> bool:
+    """Return True if this whitelisted user has a location and an active burst, pending scan, or daily schedule."""
+    if not isinstance(user_entry.get("location"), dict):
+        return False
+    tracking = user_entry.get("tracking") or {}
+    settings = user_entry.get("settings") or {}
+    if tracking.get("notify_empty_once"):
+        return True
+    burst_until = _parse_iso(tracking.get("burst_until"))
+    if burst_until is not None and now_dt <= burst_until:
+        return True
+    if _in_daily_window(now_dt) and not settings.get("schedule_paused"):
+        return True
+    return False
+
+
+def _seconds_until_due(user_entry: dict[str, Any], now_dt: datetime) -> float:
+    """Return seconds until this user is due for their next scan (0.0 if due now)."""
+    tracking = user_entry.get("tracking") or {}
+    if tracking.get("notify_empty_once"):
+        return 0.0
+    last_scanned = _parse_iso(tracking.get("last_scanned_at"))
+    if last_scanned is None:
+        return 0.0
+    elapsed = (now_dt - last_scanned).total_seconds()
+    if elapsed >= USER_COOLDOWN_SEC:
+        return 0.0
+    return max(0.0, SCAN_INTERVAL_SEC - elapsed)
+
+
+def _select_due_users(
+    state: dict[str, Any],
+    now_dt: datetime,
+    admin_chat_id: str,
+    mode: str,
+    force_report_empty: bool,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Identify users due for scanning right now and whether any user remains active."""
+    whitelist = {str(x) for x in (state.get("whitelist") or [])}
+    whitelist.add(str(admin_chat_id))
+    users = state.get("users") or {}
+
+    due_targets: list[dict[str, Any]] = []
+    any_active = False
+
+    for uid, udata in users.items():
+        if str(uid) not in whitelist:
+            continue
+        if not _is_user_active(udata, now_dt):
+            continue
+        any_active = True
+        if _seconds_until_due(udata, now_dt) <= 0.0:
+            loc = udata["location"]
+            due_targets.append(
+                {
+                    "id": str(uid),
+                    "lat": float(loc["lat"]),
+                    "lng": float(loc["lng"]),
+                    "zoom_out_clicks": int((udata.get("settings") or {}).get("zoom_out_clicks", 3)),
+                    "report_empty": bool((udata.get("tracking") or {}).get("notify_empty_once")),
+                }
+            )
+
+    # Fallback when triggered manually from GitHub UI (mode=scan) with no pending /scan flag
+    if mode == "scan" and force_report_empty and not due_targets:
+        admin_entry = users.get(str(admin_chat_id))
+        if admin_entry and isinstance(admin_entry.get("location"), dict):
+            loc = admin_entry["location"]
+            due_targets.append(
+                {
+                    "id": str(admin_chat_id),
+                    "lat": float(loc["lat"]),
+                    "lng": float(loc["lng"]),
+                    "zoom_out_clicks": int((admin_entry.get("settings") or {}).get("zoom_out_clicks", 3)),
+                    "report_empty": True,
+                }
+            )
+            any_active = True
+
+    return due_targets, any_active
+
+
+def _run_multi_user_tick(
+    store: GistStore,
+    notifier: TelegramNotifier,
+    admin_chat_id: str,
+    mode: str,
+    force_report_empty: bool = False,
+) -> tuple[bool, bool, float]:
+    """Execute one scan tick for all due whitelisted users.
+
+    Returns (should_continue_loop, was_blocked, next_sleep_sec).
+    """
+    now_dt = datetime.now(TZ_TAIPEI)
+    now_ts = int(now_dt.timestamp())
+    state = store.load_state()
+
+    due_targets, any_active = _select_due_users(state, now_dt, admin_chat_id, mode, force_report_empty)
+    if not any_active:
+        print(f"[{mode}] No active whitelisted users right now. Exiting.")
+        return False, False, 0.0
+
+    if due_targets:
+        try:
+            batch_results = fetch_spawns_batch(due_targets, headless=True)
+        except ScraperBlockedError as exc:
+            print(f"[{mode}] Blocked by target site: {exc}", file=sys.stderr)
+            state["health"]["consecutive_failures"] = int(state["health"].get("consecutive_failures", 0)) + 1
+            if _should_send_health_alert(state["health"], now_dt):
+                notifier.send_text(
+                    f"⚠️ <b>報寶貝爬蟲已暫停（遇網站阻擋或驗證）</b>\n"
+                    f"原因：<code>{exc}</code>\n"
+                    f"系統已自動中止本次抓取，請稍後人工確認網站狀態。",
+                    chat_id=admin_chat_id,
+                )
+                state["health"]["last_alert_at"] = now_dt.isoformat()
+            store.save_state(state)
+            return False, True, 0.0
+
+        any_success = False
+        last_err: str | None = None
+        for target in due_targets:
+            uid = target["id"]
+            uentry = state["users"][uid]
+            res = batch_results.get(uid) or {"error": "Missing scan result"}
+            if "error" in res:
+                last_err = res["error"]
+                print(f"[{mode}] Scan failed for user {uid}: {last_err}", file=sys.stderr)
+                continue
+
+            any_success = True
+            spawns = res["spawns"]
+            meta = res["meta"]
+            lat = target["lat"]
+            lng = target["lng"]
+
+            print(
+                f"[{mode}] User {uid} scanned ({lat:.5f}, {lng:.5f}) zoom={meta['zoom']} "
+                f"markers={meta['total_markers']} high_iv={meta['high_iv_markers']}"
+            )
+
+            notified = prune_notified_spawns(uentry.get("notified_spawns") or {}, now_dt)
+            matched = filter_spawns(spawns, lat, lng, uentry["settings"], notified, now_ts)
+
+            if matched:
+                try:
+                    notifier.notify_spawns(matched, chat_id=uid)
+                    for spawn, _, _ in matched:
+                        notified[spawn.dedup_key()] = now_dt.isoformat()
+                    print(f"[{mode}] Sent {len(matched)} IV100 alert(s) to user {uid}.")
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[{mode}] Failed to notify user {uid}: {exc}", file=sys.stderr)
+            elif target["report_empty"]:
+                iv100_total = sum(1 for s in spawns if s.iv_percent >= 99.99)
+                try:
+                    notifier.send_text(
+                        f"🔍 <b>掃描完成</b>\n"
+                        f"📍 定位：<code>{lat:.5f}, {lng:.5f}</code>（zoom {meta['zoom']}）\n"
+                        f"📊 視野內標記：{meta['total_markers']} 隻（IV100 共 {iv100_total} 隻，無未通知且符合剩餘時間條件的目標）",
+                        chat_id=uid,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[{mode}] Failed to send empty report to user {uid}: {exc}", file=sys.stderr)
+
+            uentry["notified_spawns"] = notified
+            uentry["tracking"]["notify_empty_once"] = False
+            uentry["tracking"]["last_scanned_at"] = now_dt.isoformat()
+
+        if any_success:
+            state["health"]["consecutive_failures"] = 0
+        elif last_err:
+            failures = int(state["health"].get("consecutive_failures", 0)) + 1
+            state["health"]["consecutive_failures"] = failures
+            if failures >= 2 and _should_send_health_alert(state["health"], now_dt):
+                notifier.send_text(
+                    f"⚠️ <b>報寶貝爬蟲連續失敗 ({failures} 次)</b>\n"
+                    f"錯誤：<code>{last_err[:200]}</code>\n"
+                    f"請檢查 GitHub Actions 執行紀錄。",
+                    chat_id=admin_chat_id,
+                )
+                state["health"]["last_alert_at"] = now_dt.isoformat()
+
+        store.save_state(state)
+
+    # Compute earliest next due time across still-active users
+    after_dt = datetime.now(TZ_TAIPEI)
+    whitelist = {str(x) for x in (state.get("whitelist") or [])}
+    whitelist.add(str(admin_chat_id))
+    next_delays: list[float] = []
+    for uid, udata in (state.get("users") or {}).items():
+        if str(uid) not in whitelist:
+            continue
+        if not _is_user_active(udata, after_dt):
+            continue
+        next_delays.append(_seconds_until_due(udata, after_dt))
+
+    if not next_delays:
+        return False, False, 0.0
+
+    sleep_sec = max(MIN_SLEEP_SEC, min(SCAN_INTERVAL_SEC, min(next_delays)))
+    return True, False, sleep_sec
+
+
+def _run_loop(mode: str, store: GistStore, notifier: TelegramNotifier, admin_chat_id: str) -> int:
+    if mode == "scan":
+        should_continue, blocked, sleep_sec = _run_multi_user_tick(
+            store, notifier, admin_chat_id, mode="scan", force_report_empty=True
+        )
         if blocked:
             return 2
-        now_dt = datetime.now(TZ_TAIPEI)
-        if not _in_daily_window(now_dt):
-            return 0
-        # Continue remaining 10:00~12:00 window if not paused
-        state = store.load_state()
-        if state["settings"].get("schedule_paused"):
-            return 0
-        active_mode = "daily"
-        time.sleep(SCAN_INTERVAL_SEC)
-
-    max_ticks = 16
-    for tick in range(max_ticks):
-        tick_start = time.monotonic()
-        should_continue, blocked = _run_single_tick(store, notifier, mode=active_mode)
-        if blocked:
-            return 2
-
-        now_dt = datetime.now(TZ_TAIPEI)
         if not should_continue:
-            # If burst stopped/expired while still inside 10:00~12:00 window, resume daily checks unless paused
-            if active_mode == "burst" and _in_daily_window(now_dt):
-                state = store.load_state()
-                if not state["settings"].get("schedule_paused"):
-                    print("[burst] Switching back to remaining daily 10:00~12:00 window.")
-                    active_mode = "daily"
-                    elapsed = time.monotonic() - tick_start
-                    time.sleep(max(10.0, SCAN_INTERVAL_SEC - elapsed))
-                    continue
+            return 0
+        # Continue if any user is currently in an active burst or inside the 10:00~12:00 daily window
+        now_dt = datetime.now(TZ_TAIPEI)
+        if not _in_daily_window(now_dt) and sleep_sec <= 0:
+            return 0
+        print(f"[scan] Active tracking/window detected; continuing loop in {sleep_sec:.1f}s...")
+        time.sleep(sleep_sec)
+
+    max_ticks = 30
+    for tick in range(max_ticks):
+        should_continue, blocked, sleep_sec = _run_multi_user_tick(
+            store, notifier, admin_chat_id, mode=mode
+        )
+        if blocked:
+            return 2
+        if not should_continue or tick == max_ticks - 1:
             return 0
 
-        if tick == max_ticks - 1:
-            break
-
-        if active_mode == "daily" and (now_dt.hour > 12 or (now_dt.hour == 11 and now_dt.minute >= 55)):
-            break
-
-        elapsed = time.monotonic() - tick_start
-        sleep_sec = max(10.0, SCAN_INTERVAL_SEC - elapsed)
-        print(f"[{active_mode}] Sleeping {sleep_sec:.1f}s until next 10-minute tick...")
+        print(f"[{mode}] Sleeping {sleep_sec:.1f}s until next user tick...")
         time.sleep(sleep_sec)
 
     return 0
@@ -221,11 +315,11 @@ def main() -> int:
     gist_id = os.environ["GIST_ID"]
     github_token = os.environ["GIST_TOKEN"]
     bot_token = os.environ["TELEGRAM_BOT_TOKEN"]
-    chat_id = os.environ["TELEGRAM_CHAT_ID"]
+    admin_chat_id = os.environ["TELEGRAM_CHAT_ID"]
 
-    store = GistStore(gist_id=gist_id, github_token=github_token)
-    notifier = TelegramNotifier(bot_token=bot_token, chat_id=chat_id)
-    return _run_loop(args.mode, store, notifier)
+    store = GistStore(gist_id=gist_id, github_token=github_token, admin_chat_id=admin_chat_id)
+    notifier = TelegramNotifier(bot_token=bot_token, default_chat_id=admin_chat_id)
+    return _run_loop(args.mode, store, notifier, admin_chat_id=admin_chat_id)
 
 
 if __name__ == "__main__":

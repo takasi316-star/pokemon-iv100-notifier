@@ -7,7 +7,7 @@ import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from playwright.sync_api import Page, Response, sync_playwright
+from playwright.sync_api import Browser, Page, Response, sync_playwright
 
 from filter_utils import PokemonSpawn
 
@@ -122,14 +122,14 @@ def _wait_for_fp1(responses: list[dict[str, Any]], min_count: int, timeout_sec: 
         time.sleep(0.2)
 
 
-def fetch_spawns(
+def _scrape_in_browser(
+    browser: Browser,
     lat: float,
     lng: float,
     zoom_out_clicks: int = 3,
-    headless: bool = True,
     timeout_ms: int = 30_000,
 ) -> tuple[list[PokemonSpawn], dict[str, Any]]:
-    """Open twpkinfo.com/ipoke.aspx at (lat, lng), zoom out, and return parsed high-IV spawns."""
+    """Run a clean isolated BrowserContext scan for one coordinate pair."""
     fp1_events: list[dict[str, Any]] = []
 
     def _on_response(resp: Response) -> None:
@@ -139,6 +139,129 @@ def fetch_spawns(
         mode_e = (qs.get("e") or [""])[0]
         fp1_events.append({"status": resp.status, "e": mode_e, "url": resp.url})
 
+    context = browser.new_context(
+        viewport={"width": 1280, "height": 900},
+        geolocation={"latitude": lat, "longitude": lng, "accuracy": 20},
+        permissions=["geolocation"],
+        locale="zh-TW",
+        timezone_id="Asia/Taipei",
+    )
+    try:
+        page = context.new_page()
+        page.set_default_timeout(timeout_ms)
+        _attach_ad_route_blocker(page)
+        page.on("response", _on_response)
+
+        resp = page.goto(TARGET_URL, wait_until="domcontentloaded")
+        if resp is not None and resp.status in (403, 429):
+            raise ScraperBlockedError(f"HTTP {resp.status} returned by {TARGET_URL}")
+
+        page.wait_for_selector("#map", state="attached")
+        page.wait_for_function("() => Boolean(window.map && document.querySelector('a[title=\"我的位置\"]'))")
+
+        # Check for CAPTCHA / Cloudflare block pages before interacting.
+        gate_check = page.evaluate(
+            "() => ({ title: document.title, text: (document.body && document.body.innerText) || '', hasTurnstile: !!document.querySelector('[name=\"cf-turnstile-response\"], .g-recaptcha, .h-captcha') })"
+        )
+        if gate_check.get("hasTurnstile"):
+            raise ScraperBlockedError("CAPTCHA widget detected on page")
+        block_reason = _is_blocked_page(gate_check.get("title", ""), gate_check.get("text", ""))
+        if block_reason:
+            raise ScraperBlockedError(block_reason)
+
+        # Wait briefly for initial load requests to settle, then trigger Locate.
+        page.wait_for_timeout(1500)
+        before_locate = len(fp1_events)
+        page.click('a[title="我的位置"]')
+        _wait_for_fp1(fp1_events, before_locate + 1, timeout_sec=8.0)
+        page.wait_for_timeout(1000)
+
+        # Ensure "強制顯示IV大於80的寶可夢" (#show_high_iv) is enabled.
+        page.evaluate(
+            """() => {
+                const cb = document.querySelector('#show_high_iv');
+                if (cb && !cb.checked) cb.click();
+            }"""
+        )
+        page.wait_for_timeout(500)
+
+        # Zoom out step-by-step so intermediate zoom levels do not race the final e=2 response.
+        clicks = max(0, min(6, int(zoom_out_clicks)))
+        for _ in range(clicks):
+            before_zoom = len(fp1_events)
+            page.click(".leaflet-control-zoom-out")
+            _wait_for_fp1(fp1_events, before_zoom + 1, timeout_sec=6.0)
+            page.wait_for_timeout(800)
+
+        # Wait for any trailing XHR and ensure the final zoom layer has loaded cleanly.
+        page.wait_for_timeout(2000)
+        zoom_level = int(page.evaluate("() => window.map.getZoom()"))
+        if zoom_level <= 15 and fp1_events and fp1_events[-1].get("e") != "2":
+            before_nudge = len(fp1_events)
+            page.evaluate("() => window.map.panBy([1, 0])")
+            _wait_for_fp1(fp1_events, before_nudge + 1, timeout_sec=8.0)
+            page.wait_for_timeout(1500)
+
+        if any(ev["status"] in (403, 429) for ev in fp1_events):
+            raise ScraperBlockedError("fp1.ashx returned HTTP 403/429 rate limit or block")
+
+        extracted = page.evaluate(
+            """() => {
+                const dexNames = {};
+                const pokeArr = window.poke && window.poke.poke;
+                if (Array.isArray(pokeArr)) {
+                    for (const item of pokeArr) {
+                        if (item && item.id) {
+                            dexNames[String(item.id)] = item.zhtwofficial || item.zhtw || item.name || '';
+                        }
+                    }
+                }
+                const markers = [];
+                const layers = (window.map && window.map._layers) || {};
+                for (const layer of Object.values(layers)) {
+                    if (layer && typeof layer.getLatLng === 'function' && layer.options && layer.options.times !== undefined) {
+                        const ll = layer.getLatLng();
+                        const iconHtml = (layer.options.icon && layer.options.icon.options && layer.options.icon.options.html) || '';
+                        markers.push({
+                            lat: ll.lat,
+                            lng: ll.lng,
+                            times: layer.options.times,
+                            iconHtml
+                        });
+                    }
+                }
+                const center = window.map.getCenter();
+                return {
+                    zoom: window.map.getZoom(),
+                    center: { lat: center.lat, lng: center.lng },
+                    dexNames,
+                    markers
+                };
+            }"""
+        )
+
+        spawns = _parse_marker_records(extracted["markers"], extracted["dexNames"])
+        meta = {
+            "zoom": extracted["zoom"],
+            "center": extracted["center"],
+            "total_markers": len(extracted["markers"]),
+            "high_iv_markers": len(spawns),
+            "fp1_requests": len(fp1_events),
+            "last_fp1_mode": fp1_events[-1]["e"] if fp1_events else None,
+        }
+        return spawns, meta
+    finally:
+        context.close()
+
+
+def fetch_spawns(
+    lat: float,
+    lng: float,
+    zoom_out_clicks: int = 3,
+    headless: bool = True,
+    timeout_ms: int = 30_000,
+) -> tuple[list[PokemonSpawn], dict[str, Any]]:
+    """Open twpkinfo.com/ipoke.aspx at (lat, lng), zoom out, and return parsed high-IV spawns."""
     with sync_playwright() as p:
         browser = p.chromium.launch(
             headless=headless,
@@ -148,115 +271,51 @@ def fetch_spawns(
             ],
         )
         try:
-            context = browser.new_context(
-                viewport={"width": 1280, "height": 900},
-                geolocation={"latitude": lat, "longitude": lng, "accuracy": 20},
-                permissions=["geolocation"],
-                locale="zh-TW",
-                timezone_id="Asia/Taipei",
-            )
-            page = context.new_page()
-            page.set_default_timeout(timeout_ms)
-            _attach_ad_route_blocker(page)
-            page.on("response", _on_response)
-
-            resp = page.goto(TARGET_URL, wait_until="domcontentloaded")
-            if resp is not None and resp.status in (403, 429):
-                raise ScraperBlockedError(f"HTTP {resp.status} returned by {TARGET_URL}")
-
-            page.wait_for_selector("#map", state="attached")
-            page.wait_for_function("() => Boolean(window.map && document.querySelector('a[title=\"我的位置\"]'))")
-
-            # Check for CAPTCHA / Cloudflare block pages before interacting.
-            gate_check = page.evaluate(
-                "() => ({ title: document.title, text: (document.body && document.body.innerText) || '', hasTurnstile: !!document.querySelector('[name=\"cf-turnstile-response\"], .g-recaptcha, .h-captcha') })"
-            )
-            if gate_check.get("hasTurnstile"):
-                raise ScraperBlockedError("CAPTCHA widget detected on page")
-            block_reason = _is_blocked_page(gate_check.get("title", ""), gate_check.get("text", ""))
-            if block_reason:
-                raise ScraperBlockedError(block_reason)
-
-            # Wait briefly for initial load requests to settle, then trigger Locate.
-            page.wait_for_timeout(1500)
-            before_locate = len(fp1_events)
-            page.click('a[title="我的位置"]')
-            _wait_for_fp1(fp1_events, before_locate + 1, timeout_sec=8.0)
-            page.wait_for_timeout(1000)
-
-            # Ensure "強制顯示IV大於80的寶可夢" (#show_high_iv) is enabled.
-            page.evaluate(
-                """() => {
-                    const cb = document.querySelector('#show_high_iv');
-                    if (cb && !cb.checked) cb.click();
-                }"""
-            )
-            page.wait_for_timeout(500)
-
-            # Zoom out step-by-step so intermediate zoom levels do not race the final e=2 response.
-            clicks = max(0, min(6, int(zoom_out_clicks)))
-            for _ in range(clicks):
-                before_zoom = len(fp1_events)
-                page.click(".leaflet-control-zoom-out")
-                _wait_for_fp1(fp1_events, before_zoom + 1, timeout_sec=6.0)
-                page.wait_for_timeout(800)
-
-            # Wait for any trailing XHR and ensure the final zoom layer has loaded cleanly.
-            page.wait_for_timeout(2000)
-            zoom_level = int(page.evaluate("() => window.map.getZoom()"))
-            if zoom_level <= 15 and fp1_events and fp1_events[-1].get("e") != "2":
-                before_nudge = len(fp1_events)
-                page.evaluate("() => window.map.panBy([1, 0])")
-                _wait_for_fp1(fp1_events, before_nudge + 1, timeout_sec=8.0)
-                page.wait_for_timeout(1500)
-
-            if any(ev["status"] in (403, 429) for ev in fp1_events):
-                raise ScraperBlockedError("fp1.ashx returned HTTP 403/429 rate limit or block")
-
-            extracted = page.evaluate(
-                """() => {
-                    const dexNames = {};
-                    const pokeArr = window.poke && window.poke.poke;
-                    if (Array.isArray(pokeArr)) {
-                        for (const item of pokeArr) {
-                            if (item && item.id) {
-                                dexNames[String(item.id)] = item.zhtwofficial || item.zhtw || item.name || '';
-                            }
-                        }
-                    }
-                    const markers = [];
-                    const layers = (window.map && window.map._layers) || {};
-                    for (const layer of Object.values(layers)) {
-                        if (layer && typeof layer.getLatLng === 'function' && layer.options && layer.options.times !== undefined) {
-                            const ll = layer.getLatLng();
-                            const iconHtml = (layer.options.icon && layer.options.icon.options && layer.options.icon.options.html) || '';
-                            markers.push({
-                                lat: ll.lat,
-                                lng: ll.lng,
-                                times: layer.options.times,
-                                iconHtml
-                            });
-                        }
-                    }
-                    const center = window.map.getCenter();
-                    return {
-                        zoom: window.map.getZoom(),
-                        center: { lat: center.lat, lng: center.lng },
-                        dexNames,
-                        markers
-                    };
-                }"""
-            )
-
-            spawns = _parse_marker_records(extracted["markers"], extracted["dexNames"])
-            meta = {
-                "zoom": extracted["zoom"],
-                "center": extracted["center"],
-                "total_markers": len(extracted["markers"]),
-                "high_iv_markers": len(spawns),
-                "fp1_requests": len(fp1_events),
-                "last_fp1_mode": fp1_events[-1]["e"] if fp1_events else None,
-            }
-            return spawns, meta
+            return _scrape_in_browser(browser, lat, lng, zoom_out_clicks=zoom_out_clicks, timeout_ms=timeout_ms)
         finally:
             browser.close()
+
+
+def fetch_spawns_batch(
+    targets: list[dict[str, Any]],
+    headless: bool = True,
+    timeout_ms: int = 30_000,
+) -> dict[str, dict[str, Any]]:
+    """Scan multiple user coordinates in one shared Chromium process.
+
+    Each target dict requires: id, lat, lng, zoom_out_clicks.
+    Returns mapping id -> {"spawns": ..., "meta": ...} or {"error": str}.
+    Raises ScraperBlockedError immediately if any target hits a CAPTCHA or HTTP block.
+    """
+    if not targets:
+        return {}
+
+    results: dict[str, dict[str, Any]] = {}
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            headless=headless,
+            args=[
+                "--disable-gpu",
+                f"--host-resolver-rules={_build_host_resolver_rules()}",
+            ],
+        )
+        try:
+            for item in targets:
+                uid = str(item["id"])
+                try:
+                    spawns, meta = _scrape_in_browser(
+                        browser,
+                        lat=float(item["lat"]),
+                        lng=float(item["lng"]),
+                        zoom_out_clicks=int(item.get("zoom_out_clicks", 3)),
+                        timeout_ms=timeout_ms,
+                    )
+                    results[uid] = {"spawns": spawns, "meta": meta}
+                except ScraperBlockedError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    results[uid] = {"error": str(exc)}
+        finally:
+            browser.close()
+
+    return results
