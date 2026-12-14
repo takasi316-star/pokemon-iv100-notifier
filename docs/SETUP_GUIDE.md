@@ -122,9 +122,9 @@ git push -u origin main
 1. 註冊並登入 [https://dash.cloudflare.com/](https://dash.cloudflare.com/)（免費方案即可）。
 2. 左側選單進入 **Workers & Pages → Create → Create Worker**（或選擇 **Import a repository** 連接你的 GitHub 帳號）。
 3. 選擇步驟 4 建立的 `pokemon-iv100-notifier` Repository，設定建置參數：
-   - **Root directory（根目錄）**：填入 `worker`
-   - **Build command**：留空（Cloudflare Wrangler 會自動編譯 `src/index.ts`）
-   - **Deploy command**：`npx wrangler deploy`
+   - **Root directory / Path（路徑）**：填入 `worker`（若介面沒有此欄位，則維持預設 `/` 並將下方 Deploy command 改為 `npx wrangler deploy --config worker/wrangler.toml`）
+   - **Build command**：留空
+   - **Deploy command**：`npx wrangler deploy`（或若未設 Path 則填 `npx wrangler deploy --config worker/wrangler.toml`）
    點擊 **Save and Deploy** 完成首次部署。
 4. 部署後進入該 Worker 的 **Settings → Variables and Secrets**：
    - 新增 **Variables**（明文）：

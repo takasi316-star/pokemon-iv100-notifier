@@ -128,7 +128,7 @@ async function saveState(env: Env, state: StateJson): Promise<void> {
   }
 }
 
-async function triggerWorkflow(env: Env, mode: "burst" | "scan"): Promise<void> {
+async function triggerWorkflow(env: Env, mode: "daily" | "burst" | "scan"): Promise<void> {
   const url = `https://api.github.com/repos/${env.GITHUB_OWNER}/${env.GITHUB_REPO}/actions/workflows/${env.GITHUB_WORKFLOW_FILE}/dispatches`;
   const resp = await fetch(url, {
     method: "POST",
@@ -378,5 +378,17 @@ export default {
     }
 
     return new Response("OK", { status: 200 });
+  },
+
+  async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(
+      (async () => {
+        const state = await loadState(env);
+        if (state.settings.schedule_paused) {
+          return;
+        }
+        await triggerWorkflow(env, "daily");
+      })(),
+    );
   },
 };

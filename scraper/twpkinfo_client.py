@@ -59,7 +59,8 @@ def _is_blocked_page(title: str, body_text: str) -> str | None:
 
 def _parse_marker_records(raw_markers: list[dict[str, Any]], dex_names: dict[str, str]) -> list[PokemonSpawn]:
     spawns: list[PokemonSpawn] = []
-    img_re = re.compile(r"/images/poke\d*/(\d+)\.png", re.IGNORECASE)
+    img_re = re.compile(r"/images/poke\d*/(\d+)(?:[^/\"]*)?\.png", re.IGNORECASE)
+    iv100_re = re.compile(r"(?:/images/IV100\.png|poke_divIcon[^\"']*iv100)", re.IGNORECASE)
     iv_re = re.compile(r'class="[^"]*_iv[^"]*"[^>]*>\s*(\d+)', re.IGNORECASE)
 
     for marker in raw_markers:
@@ -69,11 +70,13 @@ def _parse_marker_records(raw_markers: list[dict[str, Any]], dex_names: dict[str
             continue
 
         pokedex_id = int(img_match.group(1))
-        iv_match = iv_re.search(icon_html)
-        if not iv_match:
-            continue
-
-        iv_percent = float(int(iv_match.group(1)))
+        if iv100_re.search(icon_html):
+            iv_percent = 100.0
+        else:
+            iv_match = iv_re.search(icon_html)
+            if not iv_match:
+                continue
+            iv_percent = float(int(iv_match.group(1)))
         raw_times = marker.get("times")
         expire_ts: int | None = None
         if raw_times is not None and str(raw_times).isdigit():

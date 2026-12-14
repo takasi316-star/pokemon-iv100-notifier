@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from filter_utils import PokemonSpawn, filter_spawns, haversine_meters, prune_notified_spawns
 from telegram_notify import TelegramNotifier
+from twpkinfo_client import _parse_marker_records
 
 TZ_TAIPEI = timezone(timedelta(hours=8))
 
@@ -54,6 +55,33 @@ class FilterUtilsTests(unittest.TestCase):
         msg = TelegramNotifier.format_spawn_alert(spawn, 512.0, 620)
         self.assertIn("快龍 (#149)", msg)
         self.assertIn("https://www.google.com/maps/search/?api=1&query=25.035120,121.563200", msg)
+
+    def test_parse_marker_records_detects_iv100_image_and_forms(self) -> None:
+        raw_markers = [
+            {
+                "lat": 25.013991,
+                "lng": 121.569605,
+                "times": "1797230049000",
+                "iconHtml": '<div class="poke_divIcon_div"><img src="/images/poke1/546.png" class="poke_divIcon45_img"><div><img src="/images/IV100.png" class="poke_divIcon26_iv100_img"></div></div>',
+            },
+            {
+                "lat": 25.020000,
+                "lng": 121.560000,
+                "times": "1797230049000",
+                "iconHtml": '<div class="poke_divIcon_div"><img src="/images/poke1/19-1.png" class="poke_divIcon45_img"><div><img src="/images/IV100.png" class="poke_divIcon26_iv100_img"></div></div>',
+            },
+            {
+                "lat": 25.034544,
+                "lng": 121.558374,
+                "times": "1797230049000",
+                "iconHtml": '<div class="poke_divIcon_div"><img src="/images/poke1/39.png" class="poke_divIcon45_img"><div class="poke_divIcon45_iv_90">97</div></div>',
+            },
+        ]
+        spawns = _parse_marker_records(raw_markers, {"546": "木棉球", "19": "小拉達", "39": "胖丁"})
+        self.assertEqual(len(spawns), 3)
+        self.assertEqual((spawns[0].pokedex_id, spawns[0].name, spawns[0].iv_percent), (546, "木棉球", 100.0))
+        self.assertEqual((spawns[1].pokedex_id, spawns[1].name, spawns[1].iv_percent), (19, "小拉達", 100.0))
+        self.assertEqual((spawns[2].pokedex_id, spawns[2].name, spawns[2].iv_percent), (39, "胖丁", 97.0))
 
 
 if __name__ == "__main__":
